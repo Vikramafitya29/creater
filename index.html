@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>No-Show Intelligence Tool</title>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <style>
+    :root {
+      --orange: #e67925;
+      --orange-soft: #fff0e4;
+      --green: #278d44;
+      --red: #bf2f2f;
+      --amber: #d29400;
+      --text: #1f1f1f;
+      --line: #e5e5e5;
+      --bg: #f8f8f8;
+      --white: #fff;
+    }
+    * { box-sizing: border-box; font-family: Calibri, Arial, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    .wrap { max-width: 1400px; margin: 0 auto; padding: 16px; }
+    h1 { margin: 0 0 4px; color: var(--orange); }
+    .sub { margin: 0 0 16px; opacity: 0.8; }
+    .panel { background: var(--white); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+    .upload-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+    .drop { border: 2px dashed #c8c8c8; border-radius: 10px; background: #fafafa; padding: 12px; min-height: 96px; cursor: pointer; }
+    .drop:hover { border-color: var(--orange); background: var(--orange-soft); }
+    .drop .title { font-weight: 700; }
+    .drop .meta { font-size: 12px; margin-top: 6px; opacity: 0.8; white-space: pre-wrap; }
+    .btn { background: var(--orange); color: white; border: 0; border-radius: 8px; padding: 9px 14px; cursor: pointer; font-weight: 700; }
+    .btn.secondary { background: #555; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .tab { border: 1px solid var(--line); border-radius: 20px; padding: 7px 12px; cursor: pointer; background: #fff; }
+    .tab.active { border-color: var(--orange); background: var(--orange-soft); color: var(--orange); font-weight: 700; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; margin-bottom: 8px; }
+    .metric { border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: #fff; }
+    .metric .k { font-size: 12px; opacity: .75; }
+    .metric .v { font-size: 20px; font-weight: 700; color: var(--orange); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: white; }
+    th, td { border: 1px solid var(--line); padding: 7px; text-align: left; }
+    th { background: #fff6ef; position: sticky; top: 0; }
+    .table-wrap { overflow: auto; max-height: 58vh; border: 1px solid var(--line); border-radius: 8px; }
+    .frow { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+    select, input { padding: 7px; border: 1px solid #cfcfcf; border-radius: 6px; }
+    .risk-high { color: var(--red); font-weight: 700; }
+    .risk-medium { color: var(--amber); font-weight: 700; }
+    .risk-low { color: var(--green); font-weight: 700; }
+    .score-red { background: #fde7e7; }
+    .score-amber { background: #fff6da; }
+    .score-green { background: #e8f8ea; }
+    canvas { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; background: white; }
+    .small { font-size: 12px; opacity: .8; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>No-Show Intelligence Tool</h1>
+  <p class="sub">Single-file browser app · Local processing only · No server required</p>
+
+  <div class="panel">
+    <div class="upload-grid" id="uploadGrid"></div>
+    <div class="toolbar" style="margin-top:10px;">
+      <button class="btn" id="runBtn">Run Analysis</button>
+      <button class="btn secondary" id="resetBtn">Reset</button>
+      <span id="status" class="small"></span>
+    </div>
+  </div>
+
+  <div class="tabs" id="tabs"></div>
+  <div class="panel" id="content"></div>
+</div>
+
+<!-- hidden static inputs (never inside dynamic content) -->
+<input id="appointmentsInput" type="file" accept=".csv,.xlsx,.xls,.zip" multiple hidden>
+<input id="cdrInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
+<input id="leadInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
+<input id="ivrInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
+<input id="paymentInput" type="file" accept=".csv,.xlsx,.xls,.zip,.tsv" hidden>
+<input id="agentInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
+<input id="bulkInput" type="file" accept=".csv,.xlsx,.xls,.zip,.tsv" multiple hidden>
+
+<script>
+const state = {
+  uploads: { appointments: [], cdr: null, lead: null, ivr: null, payment: null, agent: null, bulk: [] },
+  raw: {},
+  analysis: null,
+  tab: 'Appointments'
+};
+
+const MODEL = {
+  bias: -1.35,
+  weights: { callCenter: 0.289, newPatient: 0.281, clinicRate: 0.255, leadDays: 0.246, priorNS: 0.186, hour: 0.024, monday: 0.07 }
+};
+
+const uploadSlots = [
+  ['bulk','Bulk upload (mixed files)', 'bulkInput'],
+  ['appointments','Appointment files (max 3)', 'appointmentsInput'],
+  ['cdr','CDR file', 'cdrInput'],
+  ['lead','Lead data', 'leadInput'],
+  ['ivr','IVR hangup', 'ivrInput'],
+  ['payment','Payment details', 'paymentInput'],
+  ['agent','Agent / Team list', 'agentInput'],
+];
+
+const tabs = ['Appointments','Predictions','CDR Mapping','Campaign Intel','Agents & Teams'];
+
+function el(id){ return document.getElementById(id); }
+function norm(s=''){ return String(s).trim().toLowerCase().replace(/[\s_\-\(\)\[\]]+/g,''); }
+function only10(m=''){ const d = String(m).replace(/\D/g,''); return d.slice(-10); }
+function normId(v=''){ return String(v).trim().replace(/\.0+$/,''); }
+function isValidDate(d){ return d instanceof Date && !isNaN(d.getTime()); }
+function parseDate(v){
+  if (!v && v !== 0) return null;
+  if (v instanceof Date && isValidDate(v)) return new Date(v.getFullYear(), v.getMonth(), v.getDate());
+  if (typeof v === 'number') {
+    const d = XLSX.SSF.parse_date_code(v);
+    if (!d) return null;
+    const out = new Date(d.y, d.m-1, d.d);
+    return isValidDate(out) ? out : null;
+  }
+  let s = String(v).trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const out = new Date(s.slice(0,10) + 'T00:00:00');
+    return isValidDate(out) ? out : null;
+  }
+  if (/^\d{2}-\d{2}-\d{4}/.test(s)) {
+    const [dd,mm,yy] = s.slice(0,10).split('-').map(Number);
+    const out = new Date(yy, mm-1, dd);
+    return isValidDate(out) ? out : null;
+  }
+  if (/^\d{2}\/\d{2}\/\d{4}/.test(s)) {
+    const [dd,mm,yy] = s.slice(0,10).split('/').map(Number);
+    const out = new Date(yy, mm-1, dd);
+    return isValidDate(out) ? out : null;
+  }
+  const d = new Date(s);
+  if (!isValidDate(d)) return null;
+  const out = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return isValidDate(out) ? out : null;
+}
+function fmtDate(d){ return isValidDate(d) ? d.toISOString().slice(0,10) : ''; }
+function dDays(a,b){ if(!a||!b) return 0; return Math.round((a-b)/(1000*60*60*24)); }
+function sigmoid(x){ return 1/(1+Math.exp(-x)); }
+function statusNorm(s=''){
+  const t = String(s).trim().toLowerCase();
+  if (['check-in','entry-done','late-chkin','late-chkin ','show'].includes(t)) return 'Show';
+  if (t === 'no show' || t === 'no-show') return 'No Show';
+  if (t === 'confirmed') return 'Confirmed';
+  if (t === 'cancelled' || t==='canceled') return 'Cancelled';
+  return String(s).trim();
+}
+function getByCandidates(obj, candidates){
+  const m = Object.fromEntries(Object.keys(obj).map(k=>[norm(k),k]));
+  for (const c of candidates){ if (m[norm(c)] != null) return obj[m[norm(c)]]; }
+  return '';
+}
+
+function renderUploads(){
+  const g = el('uploadGrid'); g.innerHTML = '';
+  for (const [k,title,inputId] of uploadSlots){
+    const d = document.createElement('div'); d.className='drop';
+    d.innerHTML = `<div class="title">${title}</div><div class="meta" id="meta_${k}">Drop file or click</div>`;
+    d.onclick = () => el(inputId).click();
+    d.ondragover = (e)=>{ e.preventDefault(); d.style.borderColor='var(--orange)'; };
+    d.ondragleave = ()=> d.style.borderColor='#c8c8c8';
+    d.ondrop = (e)=>{
+      e.preventDefault(); d.style.borderColor='#c8c8c8';
+      handleFiles(k, [...e.dataTransfer.files]);
+    };
+    g.appendChild(d);
+  }
+  refreshUploadMeta();
+}
+
+function renderTabs(){
+  const t = el('tabs'); t.innerHTML='';
+  tabs.forEach(name=>{
+    const b = document.createElement('div');
+    b.className = 'tab' + (state.tab===name ? ' active':'');
+    b.textContent = name;
+    b.onclick = ()=>{ state.tab = name; renderTabs(); renderContent(); };
+    t.appendChild(b);
+  });
+}
+
+async function readWorkbook(file){
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.zip')) {
+    const z = await JSZip.loadAsync(await file.arrayBuffer());
+    const entries = Object.values(z.files).filter(f=>!f.dir);
+    const xlsxFile = entries.find(f=>/\.xlsx$/i.test(f.name)) || entries.find(f=>/\.csv$/i.test(f.name));
+    if (!xlsxFile) return [];
+    const bytes = await xlsxFile.async('arraybuffer');
+    if (/\.csv$/i.test(xlsxFile.name)) return parseCSV(new TextDecoder().decode(bytes));
+    return parseXLSX(bytes);
+  }
+  if (name.endsWith('.csv') || name.endsWith('.tsv') || name.endsWith('.xls')) {
+    const text = await file.text();
+    if (name.endsWith('.xls') || text.includes('\t')) return parseCSV(text, '\t');
+    return parseCSV(text);
+  }
+  return parseXLSX(await file.arrayBuffer());
+}
+async function readWorkbookWithMeta(file){
+  return { name: file.name, rows: await readWorkbook(file) };
+}
+function parseCSV(text, delim=','){
+  const wb = XLSX.read(text, {type:'string', FS: delim});
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  return XLSX.utils.sheet_to_json(ws, {defval:''});
+}
+function parseXLSX(buf){
+  const wb = XLSX.read(buf, {type:'array'});
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  return XLSX.utils.sheet_to_json(ws, {defval:''});
+}
+
+async function handleFiles(slot, files){
+  if (slot === 'appointments' && files.length > 3) files = files.slice(0,3);
+  if (slot === 'appointments' || slot === 'bulk') state.uploads[slot] = files;
+  else state.uploads[slot] = files[0] || null;
+  refreshUploadMeta();
+}
+
+function refreshUploadMeta(){
+  for (const [k] of uploadSlots){
+    const target = el('meta_'+k);
+    if (!target) continue;
+    const u = state.uploads[k];
+    if (Array.isArray(u)) target.textContent = u.length ? u.map(f=>f.name).join('\n') : 'Drop file or click';
+    else target.textContent = u ? u.name : 'Drop file or click';
+  }
+}
+
+async function runAnalysis(){
+  try {
+    el('status').textContent = 'Parsing files...';
+    const raws = { appointments: [], cdr: [], lead: [], ivr: [], payment: [], agent: [] };
+    for (const [k] of uploadSlots){
+      if (k === 'bulk') continue;
+      const u = state.uploads[k];
+      if (Array.isArray(u)) raws[k] = (await Promise.all(u.map(readWorkbook))).flat();
+      else raws[k] = u ? await readWorkbook(u) : [];
+    }
+    if (state.uploads.bulk?.length){
+      const parsedBulk = await Promise.all(state.uploads.bulk.map(readWorkbookWithMeta));
+      parsedBulk.forEach(({name, rows})=>{
+        const slot = detectDatasetType(rows, name);
+        if (raws[slot]) raws[slot] = raws[slot].concat(rows);
+      });
+    }
+    state.raw = raws;
+
+    const appts = buildAppointments(raws.appointments || []);
+    const agentMap = buildAgentMap(raws.agent || []);
+    const noShowRows = buildNoShowRows(appts);
+    const predictions = buildPredictions(appts, noShowRows, agentMap);
+    const cdr = buildCDR(noShowRows, raws.cdr || []);
+    const campaign = buildCampaign(raws.lead || [], raws.ivr || [], raws.payment || [], appts);
+    const agentStats = buildAgents(appts, noShowRows, agentMap);
+
+    state.analysis = { appts, noShowRows, predictions, cdr, campaign, agentStats };
+    el('status').textContent = `Done. Appointments: ${appts.length.toLocaleString()} | No-shows: ${noShowRows.length.toLocaleString()}`;
+    renderContent();
+  } catch (e) {
+    console.error(e);
+    el('status').textContent = 'Analysis failed: ' + e.message;
+  }
+}
+
+function detectDatasetType(rows, fileName=''){
+  const first = rows?.[0] || {};
+  const keys = new Set(Object.keys(first).map(norm));
+  const has = (...cands)=>cands.some(c=>keys.has(norm(c)));
+  const lname = String(fileName).toLowerCase();
+  if (has('Appointment Status') && has('Appointment Add Date') && has('Patient ID')) return 'appointments';
+  if (has('Creator ID','UID') && has('Team') && has('Agent Name','Creator Name')) return 'agent';
+  if (has('Caller No','Call Date') || (has('Call Date') && has('Call Status'))) return 'cdr';
+  if (has('IVR Drops','Drops') || (has('Campaign Name') && has('Drops'))) return 'ivr';
+  if (has('Payment Status','Status') && has('Amount','Paid Amount')) return 'payment';
+  if (has('Campaign Name') && has('Mobile','Phone','Patient Contact No')) return 'lead';
+  if (/appointment|prm/.test(lname)) return 'appointments';
+  if (/agent|team/.test(lname)) return 'agent';
+  if (/cdr|call/.test(lname)) return 'cdr';
+  if (/ivr/.test(lname)) return 'ivr';
+  if (/payment|revenue/.test(lname)) return 'payment';
+  if (/lead|campaign/.test(lname)) return 'lead';
+  return 'appointments';
+}
+
+function buildAppointments(rows){
+  const out = [];
+  for (const r of rows){
+    const patientId = String(getByCandidates(r, ['Patient ID','PatientID','ptid'])).trim();
+    const date = parseDate(getByCandidates(r, ['Date','Appointment Date']));
+    const addDate = parseDate(getByCandidates(r, ['Appointment Add Date','Add Date','Created Date']));
+    const obj = {
+      patientId,
+      patientName: getByCandidates(r, ['Patient Name','Name']),
+      patientPhone: only10(getByCandidates(r, ['Patient Contact No','Mobile','Phone'])),
+      clinic: getByCandidates(r, ['Clinic Name','Clinic']),
+      date,
+      addDate,
+      status: statusNorm(getByCandidates(r, ['Appointment Status','Status'])),
+      group: getByCandidates(r, ['Creator Group','Group']) || 'Unknown',
+      creator: getByCandidates(r, ['Creator Name','Creator','Agent Name']),
+      uid: normId(getByCandidates(r, ['UID','Creator ID'])),
+      patientType: getByCandidates(r, ['Patient Type','Type']) || 'Follow On',
+      source: getByCandidates(r, ['Source','Lead Source','Campaign']) || 'Unknown',
+      time: getByCandidates(r, ['Time','Slot','Appointment Time']) || ''
+    };
+    if (!obj.patientId && !obj.patientName && !obj.patientPhone && !obj.status) continue;
+    obj.mobile = obj.patientPhone;
+    out.push(obj);
+  }
+  out.sort((a,b)=>(a.addDate?.getTime() || 0)-(b.addDate?.getTime() || 0));
+  return out;
+}
+function buildAgentMap(rows){
+  const map = new Map();
+  for (const r of rows){
+    const id = normId(getByCandidates(r,['Creator ID','UID','CreatorID']));
+    if (!id) continue;
+    map.set(id, {
+      name: getByCandidates(r,['Agent Name','Creator Name','Name']) || 'Unknown',
+      team: getByCandidates(r,['Team','Group']) || 'Unassigned'
+    });
+  }
+  return map;
+}
+function buildNoShowRows(appts){
+  const byPid = new Map();
+  appts.forEach(a=>{ if(!byPid.has(a.patientId)) byPid.set(a.patientId,[]); byPid.get(a.patientId).push(a); });
+  const out = [];
+  for (const a of appts){
+    if (a.status !== 'No Show' || !a.patientId || !a.addDate) continue;
+    const next = (byPid.get(a.patientId)||[])
+      .filter(x => x.addDate && x.addDate > a.addDate)
+      .sort((x,y)=>x.addDate-y.addDate)[0];
+    out.push({ ...a,
+      rebooked: !!next,
+      newDate: next?.date || null,
+      newAddDate: next?.addDate || null,
+      newGroup: next?.group || '',
+      newCreator: next?.creator || '',
+      newStatus: next?.status || ''
+    });
+  }
+  return out;
+}
+function priorNoShowCount(appts){
+  const map = new Map();
+  const out = new Map();
+  const sorted = [...appts].sort((a,b)=>(a.date?.getTime() || 0)-(b.date?.getTime() || 0));
+  for (const a of sorted){
+    const c = map.get(a.patientId)||0;
+    out.set(a, c);
+    if (a.status==='No Show') map.set(a.patientId,c+1);
+  }
+  return out;
+}
+function buildPredictions(appts, noShowRows, agentMap){
+  const nsPrior = priorNoShowCount(appts);
+  const clinicStats = {};
+  appts.forEach(a=>{
+    if (!clinicStats[a.clinic]) clinicStats[a.clinic]={n:0,ns:0};
+    if (['Show','No Show'].includes(a.status)) { clinicStats[a.clinic].n++; if(a.status==='No Show') clinicStats[a.clinic].ns++; }
+  });
+  const rows = [];
+  for (const a of appts.filter(x=>x.status==='Confirmed' && x.date && x.addDate)){
+    const leadDays = Math.max(0, dDays(a.date, a.addDate));
+    const prior = nsPrior.get(a) || 0;
+    const hour = parseInt(String(a.time).split(':')[0]) || 12;
+    const clinicRate = clinicStats[a.clinic]?.n ? clinicStats[a.clinic].ns / clinicStats[a.clinic].n : 0.25;
+    const x = MODEL.bias
+      + MODEL.weights.callCenter * (/call\s*center/i.test(a.group) ? 1 : 0)
+      + MODEL.weights.newPatient * (/new/i.test(a.patientType) ? 1 : 0)
+      + MODEL.weights.clinicRate * clinicRate
+      + MODEL.weights.leadDays * Math.min(1, leadDays/14)
+      + MODEL.weights.priorNS * Math.min(1, prior/4)
+      + MODEL.weights.hour * ((hour>=18&&hour<=20)?1:0)
+      + MODEL.weights.monday * (a.date?.getDay()===1?1:0);
+    const score = sigmoid(x);
+    const risk = score >= 0.40 ? 'High' : (score >= 0.28 ? 'Medium' : 'Low');
+    const factors = [];
+    if (/call\s*center/i.test(a.group)) factors.push('Call Center source');
+    if (/new/i.test(a.patientType)) factors.push('New patient');
+    if (leadDays >= 8) factors.push('Long lead time');
+    if (prior >= 1) factors.push(`Prior NS: ${prior}`);
+    if (a.date?.getDay()===1) factors.push('Monday appointment');
+    const agent = agentMap.get(a.uid);
+    rows.push({
+      patientId: a.patientId, patientName: a.patientName, patientPhone: a.patientPhone || a.mobile, clinic: a.clinic, date: fmtDate(a.date),
+      time: a.time, day: ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][a.date?.getDay()||0], source: a.source,
+      creator: a.creator || agent?.name || '', team: agent?.team || 'Unassigned', leadDays, priorNS: prior,
+      score: +(score*100).toFixed(1), risk, keyFactors: factors.join(', ') || 'Baseline'
+    });
+  }
+  return rows;
+}
+function buildCDR(noShows, cdrRows){
+  const cdrByPhone = new Map();
+  for (const r of cdrRows){
+    const p = only10(getByCandidates(r,['Caller No','Phone','Mobile','Number']));
+    if (!p) continue;
+    const d = parseDate(getByCandidates(r,['Call Date','Date','Created Date']));
+    if (!d) continue;
+    if (!cdrByPhone.has(p)) cdrByPhone.set(p, []);
+    cdrByPhone.get(p).push({ date:d, status:getByCandidates(r,['Status','Call Status']) || '' });
+  }
+  const rows = noShows.map(ns=>{
+    const calls = (cdrByPhone.get(ns.mobile) || []).sort((a,b)=>a.date-b.date);
+    const pre = calls.filter(c=>c.date < ns.date).length;
+    const post = calls.filter(c=>c.date >= ns.date).length;
+    const last = calls[calls.length-1];
+    return {
+      mobile: ns.mobile, patientName: ns.patientName, clinic: ns.clinic, nsDate: fmtDate(ns.date), group: ns.group,
+      preCalls: pre, postCalls: post, totalCalls: calls.length, lastCallDate: fmtDate(last?.date), lastCallStatus: last?.status || '',
+      rebooked: ns.rebooked ? 'Y':'N'
+    };
+  });
+  const grp = {};
+  rows.forEach(r=>{ if(!grp[r.group]) grp[r.group]={n:0,pre:0,post:0}; grp[r.group].n++; grp[r.group].pre+=r.preCalls; grp[r.group].post+=r.postCalls; });
+  return { rows, byGroup: Object.entries(grp).map(([k,v])=>({group:k, pre:v.pre/v.n, post:v.post/v.n})) };
+}
+function buildCampaign(leadRows, ivrRows, paymentRows, appts){
+  const byPhoneCampaign = new Map();
+  leadRows.forEach(r=>{
+    const p = only10(getByCandidates(r,['Mobile','Phone','Patient Contact No']));
+    if (!p) return;
+    byPhoneCampaign.set(p, {
+      campaign: getByCandidates(r,['Campaign Name','Campaign']) || 'Unknown',
+      source: getByCandidates(r,['Source','Lead Source']) || 'Unknown'
+    });
+  });
+  const ivrByCampaign = {};
+  ivrRows.forEach(r=>{ const c = getByCandidates(r,['Campaign Name','Campaign']) || 'Unknown'; ivrByCampaign[c] = (ivrByCampaign[c]||0) + (+getByCandidates(r,['IVR Drops','Drops','Count']) || 1); });
+  const payByPhone = {};
+  paymentRows.forEach(r=>{
+    const p = only10(getByCandidates(r,['Phone','Mobile','Patient Contact No']));
+    const s = String(getByCandidates(r,['Status','Payment Status'])).toLowerCase();
+    if (!p || !s.includes('success')) return;
+    payByPhone[p] = (payByPhone[p]||0) + (+getByCandidates(r,['Amount','Revenue','Paid Amount'])||0);
+  });
+  const map = {};
+  for (const a of appts){
+    const info = byPhoneCampaign.get(a.mobile) || {campaign:'Unknown',source:'Unknown'};
+    if (!map[info.campaign]) map[info.campaign] = { campaign:info.campaign, source:info.source, leads:0, appointments:0, noShows:0, ivrDrops:ivrByCampaign[info.campaign]||0, payments:0, revenue:0 };
+    map[info.campaign].appointments++;
+    if (a.status==='No Show') map[info.campaign].noShows++;
+  }
+  for (const [p,info] of byPhoneCampaign){
+    if (!map[info.campaign]) map[info.campaign]={ campaign:info.campaign, source:info.source, leads:0, appointments:0, noShows:0, ivrDrops:ivrByCampaign[info.campaign]||0, payments:0, revenue:0 };
+    map[info.campaign].leads++;
+    if (payByPhone[p]) { map[info.campaign].payments++; map[info.campaign].revenue += payByPhone[p]; }
+  }
+  return Object.values(map).map(r=>({ ...r, nsRate: r.appointments? (r.noShows/r.appointments)*100:0, conversionRate: r.leads?(r.payments/r.leads)*100:0 }));
+}
+function buildAgents(appts, noShowRows, agentMap){
+  const rebookedByUid = {};
+  noShowRows.forEach(n=>{ if(n.rebooked) rebookedByUid[n.uid]=(rebookedByUid[n.uid]||0)+1; });
+  const byUid = {};
+  appts.forEach(a=>{
+    if (!byUid[a.uid]) byUid[a.uid] = { uid:a.uid, agent:agentMap.get(a.uid)?.name || a.creator || 'Unknown', team:agentMap.get(a.uid)?.team || 'Unassigned', total:0, show:0, noShow:0, leadDays:0 };
+    byUid[a.uid].total++;
+    if(a.status==='Show') byUid[a.uid].show++;
+    if(a.status==='No Show') byUid[a.uid].noShow++;
+    byUid[a.uid].leadDays += Math.max(0, dDays(a.date, a.addDate));
+  });
+  const agents = Object.values(byUid).map(r=>({ ...r,
+    nsRate: r.total? (r.noShow/r.total)*100:0,
+    rebooked: rebookedByUid[r.uid]||0,
+    recoveryRate: r.noShow? ((rebookedByUid[r.uid]||0)/r.noShow)*100:0,
+    avgLeadDays: r.total? (r.leadDays/r.total):0
+  }));
+  const byTeam = {};
+  agents.forEach(a=>{
+    if(!byTeam[a.team]) byTeam[a.team] = { team:a.team, agents:0,total:0,show:0,noShow:0,rebooked:0 };
+    const t=byTeam[a.team]; t.agents++; t.total+=a.total; t.show+=a.show; t.noShow+=a.noShow; t.rebooked+=a.rebooked;
+  });
+  const teams = Object.values(byTeam).map(t=>({ ...t, nsRate:t.total? t.noShow/t.total*100:0, recoveryRate:t.noShow? t.rebooked/t.noShow*100:0 }));
+  return { agents, teams };
+}
+
+function exportXlsx(name, rowsOrSheets){
+  const wb = XLSX.utils.book_new();
+  if (Array.isArray(rowsOrSheets)) {
+    const ws = XLSX.utils.json_to_sheet(rowsOrSheets);
+    XLSX.utils.book_append_sheet(wb, ws, 'Data');
+  } else {
+    Object.entries(rowsOrSheets).forEach(([sheet,rows])=>{
+      const ws = XLSX.utils.json_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, sheet.slice(0,31));
+    });
+  }
+  XLSX.writeFile(wb, name);
+}
+function metricCard(k,v){ return `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`; }
+function rateClass(v, reverse=false){
+  if (reverse) return v>=60?'score-green':(v>=35?'score-amber':'score-red');
+  return v<=20?'score-green':(v<=35?'score-amber':'score-red');
+}
+
+function drawGroupBars(canvas, data){
+  const c = canvas.getContext('2d');
+  const w = canvas.width = canvas.clientWidth*window.devicePixelRatio;
+  const h = canvas.height = 260*window.devicePixelRatio;
+  c.scale(window.devicePixelRatio, window.devicePixelRatio);
+  c.clearRect(0,0,canvas.clientWidth,260);
+  const max = Math.max(1,...data.map(d=>Math.max(d.pre,d.post)));
+  const barW = Math.max(24, (canvas.clientWidth - 50) / Math.max(1,data.length*3));
+  data.forEach((d,i)=>{
+    const x = 30 + i*barW*3;
+    const preH = (d.pre/max)*180, postH = (d.post/max)*180;
+    c.fillStyle = '#6ba4ff'; c.fillRect(x, 220-preH, barW, preH);
+    c.fillStyle = '#ff9f5f'; c.fillRect(x+barW+4, 220-postH, barW, postH);
+    c.fillStyle = '#333'; c.font='12px Calibri'; c.fillText(d.group.slice(0,10), x, 240);
+  });
+}
+
+function renderTable(rows, opts={}){
+  if (!rows.length) return '<p class="small">No rows available.</p>';
+  const cols = opts.cols || Object.keys(rows[0]);
+  return `<div class="table-wrap"><table><thead><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td class="${opts.cellClass?.(c,r[c],r)||''}">${r[c] ?? ''}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
+function renderContent(){
+  const c = el('content');
+  const a = state.analysis;
+  if (!a) { c.innerHTML = '<p>Upload files and click <b>Run Analysis</b>.</p>'; return; }
+
+  if (state.tab === 'Appointments') {
+    const shows = a.appts.filter(x=>x.status==='Show').length;
+    const noShows = a.noShowRows.length;
+    const rebooked = a.noShowRows.filter(x=>x.rebooked).length;
+    const rows = a.noShowRows.map(r=>({
+      'Patient Phone Number': r.patientPhone || r.mobile,
+      'Clinic Name': r.clinic,
+      'Original Add date': fmtDate(r.addDate),
+      'Appointment Status': r.status,
+      'Creator Group': r.group,
+      'Creator Name': r.creator,
+      'Rebooked': r.rebooked?'Y':'N',
+      'New app date': fmtDate(r.newDate),
+      'New appointment add date': fmtDate(r.newAddDate),
+      'New group': r.newGroup,
+      'New creator name': r.newCreator,
+      'New status': r.newStatus
+    }));
+    c.innerHTML = `<div class="metrics">
+      ${metricCard('Total appointments', a.appts.length)}
+      ${metricCard('No-shows', noShows)}
+      ${metricCard('Shows', shows)}
+      ${metricCard('Re-booked', rebooked)}
+      ${metricCard('Recovery rate', `${noShows?((rebooked/noShows)*100).toFixed(1):0}%`)}
+      ${metricCard('Not re-booked', noShows-rebooked)}
+    </div>
+    <div class="toolbar"><button class="btn" id="expAppt">Export Appointments</button></div>
+    ${renderTable(rows)}`;
+    el('expAppt').onclick = ()=>exportXlsx('no_show_history.xlsx', rows);
+  }
+
+  if (state.tab === 'Predictions') {
+    const riskFilter = `<div class="frow"><label>Risk Filter
+      <select id="riskFilter"><option value="High,Medium">High + Medium</option><option value="High,Medium,Low">All</option><option value="High">High only</option></select></label>
+      <button class="btn" id="expPred">Export Predictions</button></div>`;
+    c.innerHTML = riskFilter + '<div id="predTable"></div>';
+    const draw = ()=>{
+      const allowed = el('riskFilter').value.split(',');
+      const rows = state.analysis.predictions.filter(r=>allowed.includes(r.risk));
+      el('predTable').innerHTML = renderTable(rows, { cellClass:(k,v)=>k==='risk' ? `risk-${String(v).toLowerCase()}`:'' });
+    };
+    draw();
+    el('riskFilter').onchange = draw;
+    el('expPred').onclick = ()=>exportXlsx('predictions.xlsx', state.analysis.predictions);
+  }
+
+  if (state.tab === 'CDR Mapping') {
+    const rows = a.cdr.rows;
+    const matched = rows.filter(r=>r.totalCalls>0).length;
+    c.innerHTML = `<div class="metrics">
+      ${metricCard('No-shows tracked', rows.length)}
+      ${metricCard('CDR match rate', `${rows.length?((matched/rows.length)*100).toFixed(1):0}%`)}
+      ${metricCard('Avg pre-appt calls', `${avg(rows.map(r=>r.preCalls)).toFixed(2)}`)}
+      ${metricCard('Avg post-NS calls', `${avg(rows.map(r=>r.postCalls)).toFixed(2)}`)}
+      ${metricCard('Zero follow-up', rows.filter(r=>r.postCalls===0).length)}
+    </div>
+    <div class="toolbar"><button class="btn" id="expCdr">Export CDR Mapping</button></div>
+    <canvas id="cdrChart"></canvas>
+    ${renderTable(rows)} `;
+    drawGroupBars(el('cdrChart'), a.cdr.byGroup);
+    el('expCdr').onclick = ()=>exportXlsx('cdr_mapping.xlsx', rows);
+  }
+
+  if (state.tab === 'Campaign Intel') {
+    const rows = a.campaign.map(r=>({
+      'Campaign Name': r.campaign, 'Source': r.source, 'Leads': r.leads, 'Appointments': r.appointments, 'No-Shows': r.noShows,
+      'NS Rate': `${r.nsRate.toFixed(1)}%`, 'IVR Drops': r.ivrDrops, 'Payments': r.payments, 'Revenue (₹)': r.revenue.toFixed(0), 'Conversion Rate': `${r.conversionRate.toFixed(1)}%`
+    }));
+    c.innerHTML = `<div class="toolbar"><button class="btn" id="expCamp">Export Campaign Intel</button></div>
+      ${renderTable(rows)}`;
+    el('expCamp').onclick = ()=>exportXlsx('campaign_intel.xlsx', rows);
+  }
+
+  if (state.tab === 'Agents & Teams') {
+    const tRows = a.agentStats.teams.map(t=>({ Team:t.team, 'Agent count':t.agents, 'Total Appts':t.total, Shows:t.show, 'No-Shows':t.noShow, 'NS Rate':t.nsRate.toFixed(1)+'%', Rebooked:t.rebooked, 'Recovery Rate':t.recoveryRate.toFixed(1)+'%' }));
+    const aRows = a.agentStats.agents.map(r=>({ 'Creator ID':r.uid, 'Agent Name':r.agent, Team:r.team, 'Total Appts':r.total, Shows:r.show, 'No-Shows':r.noShow, 'NS Rate':r.nsRate.toFixed(1)+'%', Rebooked:r.rebooked, 'Recovery Rate':r.recoveryRate.toFixed(1)+'%', 'Avg Lead Days':r.avgLeadDays.toFixed(1) }));
+    c.innerHTML = `<div class="toolbar"><button class="btn" id="expAgent">Export Agents & Teams</button></div>
+      <h3>Team Summary</h3>${renderTable(tRows, {cellClass:(k,v)=>k==='NS Rate'?rateClass(parseFloat(v)):k==='Recovery Rate'?rateClass(parseFloat(v),true):''})}
+      <h3>Agent Breakdown</h3>${renderTable(aRows, {cellClass:(k,v)=>k==='NS Rate'?rateClass(parseFloat(v)):k==='Recovery Rate'?rateClass(parseFloat(v),true):''})}`;
+    el('expAgent').onclick = ()=>exportXlsx('agents_teams.xlsx', { 'Team Summary': tRows, 'Agent Breakdown': aRows });
+  }
+}
+function avg(arr){ return arr.length ? arr.reduce((a,b)=>a+b,0)/arr.length : 0; }
+
+el('appointmentsInput').onchange = e=>handleFiles('appointments', [...e.target.files]);
+el('cdrInput').onchange = e=>handleFiles('cdr', [...e.target.files]);
+el('leadInput').onchange = e=>handleFiles('lead', [...e.target.files]);
+el('ivrInput').onchange = e=>handleFiles('ivr', [...e.target.files]);
+el('paymentInput').onchange = e=>handleFiles('payment', [...e.target.files]);
+el('agentInput').onchange = e=>handleFiles('agent', [...e.target.files]);
+el('bulkInput').onchange = e=>handleFiles('bulk', [...e.target.files]);
+el('runBtn').onclick = runAnalysis;
+el('resetBtn').onclick = ()=>{ state.uploads={appointments:[],cdr:null,lead:null,ivr:null,payment:null,agent:null,bulk:[]}; state.raw={}; state.analysis=null; refreshUploadMeta(); renderContent(); el('status').textContent='Reset complete'; };
+
+renderUploads();
+renderTabs();
+renderContent();
+</script>
+</body>
+</html>
