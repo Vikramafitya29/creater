@@ -80,10 +80,11 @@
 <input id="ivrInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
 <input id="paymentInput" type="file" accept=".csv,.xlsx,.xls,.zip,.tsv" hidden>
 <input id="agentInput" type="file" accept=".csv,.xlsx,.xls,.zip" hidden>
+<input id="bulkInput" type="file" accept=".csv,.xlsx,.xls,.zip,.tsv" multiple hidden>
 
 <script>
 const state = {
-  uploads: { appointments: [], cdr: null, lead: null, ivr: null, payment: null, agent: null },
+  uploads: { appointments: [], cdr: null, lead: null, ivr: null, payment: null, agent: null, bulk: [] },
   raw: {},
   analysis: null,
   tab: 'Appointments'
@@ -95,6 +96,7 @@ const MODEL = {
 };
 
 const uploadSlots = [
+  ['bulk','Bulk upload (mixed files)', 'bulkInput'],
   ['appointments','Appointment files (max 3)', 'appointmentsInput'],
   ['cdr','CDR file', 'cdrInput'],
   ['lead','Lead data', 'leadInput'],
@@ -108,6 +110,7 @@ const tabs = ['Appointments','Predictions','CDR Mapping','Campaign Intel','Agent
 function el(id){ return document.getElementById(id); }
 function norm(s=''){ return String(s).trim().toLowerCase().replace(/[\s_\-\(\)\[\]]+/g,''); }
 function only10(m=''){ const d = String(m).replace(/\D/g,''); return d.slice(-10); }
+function normId(v=''){ return String(v).trim().replace(/\.0+$/,''); }
 function isValidDate(d){ return d instanceof Date && !isNaN(d.getTime()); }
 function parseDate(v){
   if (!v && v !== 0) return null;
@@ -202,6 +205,9 @@ async function readWorkbook(file){
   }
   return parseXLSX(await file.arrayBuffer());
 }
+async function readWorkbookWithMeta(file){
+  return { name: file.name, rows: await readWorkbook(file) };
+}
 function parseCSV(text, delim=','){
   const wb = XLSX.read(text, {type:'string', FS: delim});
   const ws = wb.Sheets[wb.SheetNames[0]];
@@ -215,7 +221,7 @@ function parseXLSX(buf){
 
 async function handleFiles(slot, files){
   if (slot === 'appointments' && files.length > 3) files = files.slice(0,3);
-  if (slot === 'appointments') state.uploads[slot] = files;
+  if (slot === 'appointments' || slot === 'bulk') state.uploads[slot] = files;
   else state.uploads[slot] = files[0] || null;
   refreshUploadMeta();
 }
@@ -233,11 +239,19 @@ function refreshUploadMeta(){
 async function runAnalysis(){
   try {
     el('status').textContent = 'Parsing files...';
-    const raws = {};
+    const raws = { appointments: [], cdr: [], lead: [], ivr: [], payment: [], agent: [] };
     for (const [k] of uploadSlots){
+      if (k === 'bulk') continue;
       const u = state.uploads[k];
       if (Array.isArray(u)) raws[k] = (await Promise.all(u.map(readWorkbook))).flat();
       else raws[k] = u ? await readWorkbook(u) : [];
+    }
+    if (state.uploads.bulk?.length){
+      const parsedBulk = await Promise.all(state.uploads.bulk.map(readWorkbookWithMeta));
+      parsedBulk.forEach(({name, rows})=>{
+        const slot = detectDatasetType(rows, name);
+        if (raws[slot]) raws[slot] = raws[slot].concat(rows);
+      });
     }
     state.raw = raws;
 
@@ -258,39 +272,58 @@ async function runAnalysis(){
   }
 }
 
+function detectDatasetType(rows, fileName=''){
+  const first = rows?.[0] || {};
+  const keys = new Set(Object.keys(first).map(norm));
+  const has = (...cands)=>cands.some(c=>keys.has(norm(c)));
+  const lname = String(fileName).toLowerCase();
+  if (has('Appointment Status') && has('Appointment Add Date') && has('Patient ID')) return 'appointments';
+  if (has('Creator ID','UID') && has('Team') && has('Agent Name','Creator Name')) return 'agent';
+  if (has('Caller No','Call Date') || (has('Call Date') && has('Call Status'))) return 'cdr';
+  if (has('IVR Drops','Drops') || (has('Campaign Name') && has('Drops'))) return 'ivr';
+  if (has('Payment Status','Status') && has('Amount','Paid Amount')) return 'payment';
+  if (has('Campaign Name') && has('Mobile','Phone','Patient Contact No')) return 'lead';
+  if (/appointment|prm/.test(lname)) return 'appointments';
+  if (/agent|team/.test(lname)) return 'agent';
+  if (/cdr|call/.test(lname)) return 'cdr';
+  if (/ivr/.test(lname)) return 'ivr';
+  if (/payment|revenue/.test(lname)) return 'payment';
+  if (/lead|campaign/.test(lname)) return 'lead';
+  return 'appointments';
+}
+
 function buildAppointments(rows){
   const out = [];
-  const seen = new Set();
   for (const r of rows){
+    const patientId = String(getByCandidates(r, ['Patient ID','PatientID','ptid'])).trim();
+    const date = parseDate(getByCandidates(r, ['Date','Appointment Date']));
+    const addDate = parseDate(getByCandidates(r, ['Appointment Add Date','Add Date','Created Date']));
     const obj = {
-      patientId: getByCandidates(r, ['Patient ID','PatientID','ptid']),
+      patientId,
       patientName: getByCandidates(r, ['Patient Name','Name']),
       patientPhone: only10(getByCandidates(r, ['Patient Contact No','Mobile','Phone'])),
       clinic: getByCandidates(r, ['Clinic Name','Clinic']),
-      date: parseDate(getByCandidates(r, ['Date','Appointment Date'])),
-      addDate: parseDate(getByCandidates(r, ['Appointment Add Date','Add Date','Created Date'])),
+      date,
+      addDate,
       status: statusNorm(getByCandidates(r, ['Appointment Status','Status'])),
       group: getByCandidates(r, ['Creator Group','Group']) || 'Unknown',
       creator: getByCandidates(r, ['Creator Name','Creator','Agent Name']),
-      uid: String(getByCandidates(r, ['UID','Creator ID'])).trim(),
+      uid: normId(getByCandidates(r, ['UID','Creator ID'])),
       patientType: getByCandidates(r, ['Patient Type','Type']) || 'Follow On',
       source: getByCandidates(r, ['Source','Lead Source','Campaign']) || 'Unknown',
       time: getByCandidates(r, ['Time','Slot','Appointment Time']) || ''
     };
-    if (!obj.patientId || !obj.date || !obj.addDate) continue;
+    if (!obj.patientId && !obj.patientName && !obj.patientPhone && !obj.status) continue;
     obj.mobile = obj.patientPhone;
-    const key = `${obj.patientId}|${fmtDate(obj.date)}|${fmtDate(obj.addDate)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
     out.push(obj);
   }
-  out.sort((a,b)=>a.addDate-b.addDate);
+  out.sort((a,b)=>(a.addDate?.getTime() || 0)-(b.addDate?.getTime() || 0));
   return out;
 }
 function buildAgentMap(rows){
   const map = new Map();
   for (const r of rows){
-    const id = String(getByCandidates(r,['Creator ID','UID','CreatorID'])).trim();
+    const id = normId(getByCandidates(r,['Creator ID','UID','CreatorID']));
     if (!id) continue;
     map.set(id, {
       name: getByCandidates(r,['Agent Name','Creator Name','Name']) || 'Unknown',
@@ -304,9 +337,9 @@ function buildNoShowRows(appts){
   appts.forEach(a=>{ if(!byPid.has(a.patientId)) byPid.set(a.patientId,[]); byPid.get(a.patientId).push(a); });
   const out = [];
   for (const a of appts){
-    if (a.status !== 'No Show') continue;
+    if (a.status !== 'No Show' || !a.patientId || !a.addDate) continue;
     const next = (byPid.get(a.patientId)||[])
-      .filter(x => x.addDate > a.addDate)
+      .filter(x => x.addDate && x.addDate > a.addDate)
       .sort((x,y)=>x.addDate-y.addDate)[0];
     out.push({ ...a,
       rebooked: !!next,
@@ -322,7 +355,7 @@ function buildNoShowRows(appts){
 function priorNoShowCount(appts){
   const map = new Map();
   const out = new Map();
-  const sorted = [...appts].sort((a,b)=>a.date-b.date);
+  const sorted = [...appts].sort((a,b)=>(a.date?.getTime() || 0)-(b.date?.getTime() || 0));
   for (const a of sorted){
     const c = map.get(a.patientId)||0;
     out.set(a, c);
@@ -338,7 +371,7 @@ function buildPredictions(appts, noShowRows, agentMap){
     if (['Show','No Show'].includes(a.status)) { clinicStats[a.clinic].n++; if(a.status==='No Show') clinicStats[a.clinic].ns++; }
   });
   const rows = [];
-  for (const a of appts.filter(x=>x.status==='Confirmed')){
+  for (const a of appts.filter(x=>x.status==='Confirmed' && x.date && x.addDate)){
     const leadDays = Math.max(0, dDays(a.date, a.addDate));
     const prior = nsPrior.get(a) || 0;
     const hour = parseInt(String(a.time).split(':')[0]) || 12;
@@ -591,8 +624,9 @@ el('leadInput').onchange = e=>handleFiles('lead', [...e.target.files]);
 el('ivrInput').onchange = e=>handleFiles('ivr', [...e.target.files]);
 el('paymentInput').onchange = e=>handleFiles('payment', [...e.target.files]);
 el('agentInput').onchange = e=>handleFiles('agent', [...e.target.files]);
+el('bulkInput').onchange = e=>handleFiles('bulk', [...e.target.files]);
 el('runBtn').onclick = runAnalysis;
-el('resetBtn').onclick = ()=>{ state.uploads={appointments:[],cdr:null,lead:null,ivr:null,payment:null,agent:null}; state.raw={}; state.analysis=null; refreshUploadMeta(); renderContent(); el('status').textContent='Reset complete'; };
+el('resetBtn').onclick = ()=>{ state.uploads={appointments:[],cdr:null,lead:null,ivr:null,payment:null,agent:null,bulk:[]}; state.raw={}; state.analysis=null; refreshUploadMeta(); renderContent(); el('status').textContent='Reset complete'; };
 
 renderUploads();
 renderTabs();
