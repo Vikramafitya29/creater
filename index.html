@@ -265,7 +265,7 @@ function buildAppointments(rows){
     const obj = {
       patientId: getByCandidates(r, ['Patient ID','PatientID','ptid']),
       patientName: getByCandidates(r, ['Patient Name','Name']),
-      mobile: only10(getByCandidates(r, ['Patient Contact No','Mobile','Phone'])),
+      patientPhone: only10(getByCandidates(r, ['Patient Contact No','Mobile','Phone'])),
       clinic: getByCandidates(r, ['Clinic Name','Clinic']),
       date: parseDate(getByCandidates(r, ['Date','Appointment Date'])),
       addDate: parseDate(getByCandidates(r, ['Appointment Add Date','Add Date','Created Date'])),
@@ -278,6 +278,7 @@ function buildAppointments(rows){
       time: getByCandidates(r, ['Time','Slot','Appointment Time']) || ''
     };
     if (!obj.patientId || !obj.date || !obj.addDate) continue;
+    obj.mobile = obj.patientPhone;
     const key = `${obj.patientId}|${fmtDate(obj.date)}|${fmtDate(obj.addDate)}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -360,7 +361,7 @@ function buildPredictions(appts, noShowRows, agentMap){
     if (a.date?.getDay()===1) factors.push('Monday appointment');
     const agent = agentMap.get(a.uid);
     rows.push({
-      patientId: a.patientId, patientName: a.patientName, mobile: a.mobile, clinic: a.clinic, date: fmtDate(a.date),
+      patientId: a.patientId, patientName: a.patientName, patientPhone: a.patientPhone || a.mobile, clinic: a.clinic, date: fmtDate(a.date),
       time: a.time, day: ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][a.date?.getDay()||0], source: a.source,
       creator: a.creator || agent?.name || '', team: agent?.team || 'Unassigned', leadDays, priorNS: prior,
       score: +(score*100).toFixed(1), risk, keyFactors: factors.join(', ') || 'Baseline'
@@ -505,6 +506,7 @@ function renderContent(){
     const noShows = a.noShowRows.length;
     const rebooked = a.noShowRows.filter(x=>x.rebooked).length;
     const rows = a.noShowRows.map(r=>({
+      'Patient Phone Number': r.patientPhone || r.mobile,
       'Clinic Name': r.clinic,
       'Original Add date': fmtDate(r.addDate),
       'Appointment Status': r.status,
